@@ -1,4 +1,7 @@
 import ast
+import asyncio
+import base64
+import json
 import os
 import sys
 import unittest
@@ -517,6 +520,126 @@ class ToolRequestConstructionTests(unittest.TestCase):
                 "heightPixels": 200,
             },
         )
+
+
+class CredentialsFromConfigTests(unittest.TestCase):
+    def test_valid_service_account_config_returns_credentials(self):
+        try:
+            from cryptography.hazmat.primitives import serialization
+            from cryptography.hazmat.primitives.asymmetric import rsa
+        except ImportError:
+            self.skipTest("cryptography not available")
+        key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        pem = key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        ).decode()
+        info = {
+            "type": "service_account",
+            "project_id": "test-project",
+            "private_key": pem,
+            "client_email": "bot@test-project.iam.gserviceaccount.com",
+            "token_uri": "https://oauth2.googleapis.com/token",
+        }
+        config = base64.b64encode(json.dumps(info).encode()).decode()
+        with patch.object(server.logger, "info"):
+            creds = server._credentials_from_config(config)
+        self.assertIsNotNone(creds)
+        self.assertEqual(
+            creds.service_account_email,
+            "bot@test-project.iam.gserviceaccount.com",
+        )
+
+    def test_garbage_base64_returns_none_instead_of_raising(self):
+        with patch.object(server.logger, "error") as log_error:
+            self.assertIsNone(server._credentials_from_config("!!!not-base64!!!"))
+        log_error.assert_called_once()
+
+    def test_oauth_client_secrets_returns_none_instead_of_raising(self):
+        oauth = {"installed": {"client_id": "x", "client_secret": "y"}}
+        config = base64.b64encode(json.dumps(oauth).encode()).decode()
+        with patch.object(server.logger, "error") as log_error:
+            self.assertIsNone(server._credentials_from_config(config))
+        log_error.assert_called_once()
+
+    def test_corrupt_private_key_returns_none_instead_of_raising(self):
+        info = {
+            "type": "service_account",
+            "client_email": "bot@test-project.iam.gserviceaccount.com",
+            "token_uri": "https://oauth2.googleapis.com/token",
+            "private_key": "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n",
+        }
+        config = base64.b64encode(json.dumps(info).encode()).decode()
+        with patch.object(server.logger, "error") as log_error:
+            self.assertIsNone(server._credentials_from_config(config))
+        log_error.assert_called_once()
+
+
+class DeferredAuthTests(unittest.TestCase):
+    """Bad credentials must not kill the MCP transport (initialize).
+
+    A client/gateway that cannot reconnect on its own stays usable:
+    tool calls fail with a clear tool-level error and authentication is
+    retried on the next call, so fixing the credential file heals the
+    server without restart or reconnect.
+    """
+
+    def test_lifespan_yields_context_when_all_auth_methods_fail(self):
+        async def enter_lifespan():
+            async with server.spreadsheet_lifespan(server.mcp) as ctx:
+                return ctx
+
+        with patch.object(
+            server,
+            "_load_credentials",
+            side_effect=Exception("All authentication methods failed. Please configure credentials."),
+        ), patch.object(server.logger, "error") as log_error:
+            ctx = asyncio.run(enter_lifespan())
+
+        log_error.assert_called_once()
+        self.assertIsNone(ctx.folder_id)
+        with patch.object(
+            server,
+            "_load_credentials",
+            side_effect=Exception("All authentication methods failed. Please configure credentials."),
+        ):
+            with self.assertRaises(RuntimeError) as cm:
+                _ = ctx.sheets_service
+        self.assertIn("service unavailable", str(cm.exception))
+        self.assertIn("All authentication methods failed", str(cm.exception))
+
+    def test_sheets_service_retries_after_failure_then_caches_success(self):
+        ctx = server.SpreadsheetContext()
+        with patch.object(
+            server,
+            "_load_credentials",
+            side_effect=[Exception("no creds yet"), "creds"],
+        ) as load, patch.object(
+            server, "_build_services", return_value=("sheets-svc", "drive-svc")
+        ) as build:
+            with self.assertRaises(RuntimeError):
+                _ = ctx.sheets_service
+            self.assertEqual(ctx.sheets_service, "sheets-svc")
+            # Cached after first success: no further auth/build attempts.
+            self.assertEqual(ctx.sheets_service, "sheets-svc")
+        self.assertEqual(load.call_count, 2)
+        build.assert_called_once_with("creds")
+
+    def test_prebuilt_services_are_returned_without_rebuilding(self):
+        ctx = server.SpreadsheetContext(_sheets_service="sheets-svc", _drive_service="drive-svc")
+        with patch.object(
+            server, "_load_credentials", side_effect=AssertionError("must not be called")
+        ):
+            self.assertEqual(ctx.sheets_service, "sheets-svc")
+
+    def test_drive_service_is_none_when_drive_scope_not_enabled(self):
+        ctx = server.SpreadsheetContext()
+        sheets_only = ["https://www.googleapis.com/auth/spreadsheets"]
+        with patch.object(server, "SCOPES", sheets_only), patch.object(
+            server, "_load_credentials", side_effect=AssertionError("must not be called")
+        ):
+            self.assertIsNone(ctx.drive_service)
 
 
 if __name__ == "__main__":

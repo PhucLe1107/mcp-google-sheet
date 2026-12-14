@@ -8,9 +8,10 @@ import base64
 import logging
 import os
 import sys
+import threading
 from typing import List, Dict, Any, Optional, Union
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from contextlib import asynccontextmanager
 from collections.abc import AsyncIterator
 
@@ -78,21 +79,89 @@ ENABLED_TOOLS = _parse_enabled_tools()
 
 @dataclass
 class SpreadsheetContext:
-    """Context for Google Spreadsheet service"""
-    sheets_service: Any
-    drive_service: Any
+    """Context for Google Spreadsheet service.
+
+    Services are built lazily (and cached on success) so that broken
+    credentials never kill the MCP transport during initialize: accessing
+    ``sheets_service`` with unavailable credentials raises a tool-level
+    ``RuntimeError`` instead, and the next access retries authentication.
+    This keeps the client connection alive across credential outages, so
+    a client that cannot reconnect on its own (e.g. an MCP hub/gateway
+    holding a dead transport) is not permanently poisoned, and replacing
+    the credential file heals the server without any reconnect/restart.
+    """
+
+    _sheets_service: Any = field(default=None, repr=False)
+    _drive_service: Any = field(default=None, repr=False)
     folder_id: Optional[str] = None
+    _build_lock: threading.Lock = field(default_factory=threading.Lock, repr=False, compare=False)
+
+    def _ensure_built(self) -> Any:
+        if self._sheets_service is not None:
+            return self._sheets_service
+        with self._build_lock:
+            if self._sheets_service is not None:
+                return self._sheets_service
+            try:
+                creds = _load_credentials()
+                sheets_service, drive_service = _build_services(creds)
+            except Exception as e:
+                raise RuntimeError(
+                    "Google Sheets service unavailable: all authentication "
+                    "methods failed. Fix credentials (CREDENTIALS_CONFIG / "
+                    "SERVICE_ACCOUNT_PATH / GOOGLE_APPLICATION_CREDENTIALS) "
+                    "and retry; the server stays connected and retries "
+                    f"authentication on the next call. Details: {e}"
+                ) from e
+            self._sheets_service = sheets_service
+            self._drive_service = drive_service
+            return self._sheets_service
+
+    @property
+    def sheets_service(self) -> Any:
+        return self._ensure_built()
+
+    @property
+    def drive_service(self) -> Any:
+        if 'https://www.googleapis.com/auth/drive' not in SCOPES:
+            return None
+        self._ensure_built()
+        return self._drive_service
 
 
-@asynccontextmanager
-async def spreadsheet_lifespan(server: FastMCP) -> AsyncIterator[SpreadsheetContext]:
-    """Manage Google Spreadsheet API connection lifecycle"""
-    # Authenticate and build the service
+def _credentials_from_config(config: str) -> Optional[Any]:
+    """Build credentials from the base64 CREDENTIALS_CONFIG env var.
+
+    Returns None (and logs why) instead of raising, so a malformed value
+    (bad base64, truncated/corrupt ``private_key``, or OAuth client-secrets
+    JSON passed by mistake) falls through to the other auth methods rather
+    than crashing the lifespan with an opaque traceback.
+    """
+    try:
+        info = json.loads(base64.b64decode(config))
+        creds = service_account.Credentials.from_service_account_info(info, scopes=SCOPES)
+    except Exception as e:
+        logger.error(
+            "Error using CREDENTIALS_CONFIG (expected base64-encoded "
+            "service-account JSON with intact private_key): %s",
+            e,
+        )
+        return None
+    logger.info("Using service account authentication from CREDENTIALS_CONFIG")
+    return creds
+
+
+def _load_credentials() -> Any:
+    """Load Google credentials via config, service account, OAuth, then ADC.
+
+    Raises Exception if every method fails; callers that must keep the
+    MCP transport alive (lifespan, lazy context) handle that themselves.
+    """
     creds = None
 
     if CREDENTIALS_CONFIG:
-        creds = service_account.Credentials.from_service_account_info(json.loads(base64.b64decode(CREDENTIALS_CONFIG)), scopes=SCOPES)
-    
+        creds = _credentials_from_config(CREDENTIALS_CONFIG)
+
     # Check for explicit service account authentication first (custom SERVICE_ACCOUNT_PATH)
     if not creds and SERVICE_ACCOUNT_PATH and os.path.exists(SERVICE_ACCOUNT_PATH):
         try:
@@ -157,21 +226,53 @@ async def spreadsheet_lifespan(server: FastMCP) -> AsyncIterator[SpreadsheetCont
             logger.error("Error using Application Default Credentials: %s", e)
             raise Exception("All authentication methods failed. Please configure credentials.")
     
-    # Build the services
+    return creds
+
+
+def _build_services(creds: Any):
+    """Build Sheets (and optionally Drive) API clients from credentials."""
     sheets_service = build('sheets', 'v4', credentials=creds, cache_discovery=False)
-    
+
     drive_service = None
     if 'https://www.googleapis.com/auth/drive' in SCOPES:
         try:
             drive_service = build('drive', 'v3', credentials=creds, cache_discovery=False)
         except Exception as e:
             logger.error("Error building Drive service: %s", e)
-    
+
+    return sheets_service, drive_service
+
+
+@asynccontextmanager
+async def spreadsheet_lifespan(server: FastMCP) -> AsyncIterator[SpreadsheetContext]:
+    """Manage Google Spreadsheet API connection lifecycle.
+
+    Never raises for credential failures: services are built lazily by
+    SpreadsheetContext and retried on each tool call, so initialize and
+    tools/list succeed even when Google credentials are unavailable.
+    """
+    # Authenticate and build the services eagerly when possible, but a
+    # failure here must not abort the session before initialize.
+    sheets_service = None
+    drive_service = None
+    try:
+        creds = _load_credentials()
+        sheets_service, drive_service = _build_services(creds)
+    except Exception as e:
+        logger.error(
+            "Google credentials unavailable at startup: %s. The server "
+            "stays connected; tool calls will retry authentication. Fix "
+            "credentials (CREDENTIALS_CONFIG / SERVICE_ACCOUNT_PATH / "
+            "GOOGLE_APPLICATION_CREDENTIALS) — replacing the credential "
+            "file is picked up without restart or reconnect.",
+            e,
+        )
+
     try:
         # Provide the service in the context
         yield SpreadsheetContext(
-            sheets_service=sheets_service,
-            drive_service=drive_service,
+            _sheets_service=sheets_service,
+            _drive_service=drive_service,
             folder_id=DRIVE_FOLDER_ID if DRIVE_FOLDER_ID else None
         )
     finally:
