@@ -332,7 +332,7 @@ _Refer to the [ID Reference Guide](#-id-reference-guide) for more information ab
 *   **Why?** Useful in environments like Docker, Kubernetes, or CI/CD where managing files is hard, but environment variables are easy/secure. Avoids file system access.
 *   **How?** Instead of providing a *path* to the credentials file, you provide the *content* of the file, encoded in Base64, directly in an environment variable.
 *   **Steps:**
-    1.  **Get your credentials JSON file** (either Service Account key or OAuth Client ID file). Let's call it `your_credentials.json`.
+    1.  **Get your credentials JSON file**. This must be a **Service Account key** (`"type": "service_account"` with an intact `private_key`) — OAuth Client ID JSON is not accepted here and will fail authentication. Let's call it `your_credentials.json`. Verify before deploying: decoding the value must yield JSON whose `private_key` parses (e.g. `service_account.Credentials.from_service_account_info(...)` succeeds); a truncated/corrupt key makes the server fail to start.
     2.  **Generate the Base64 string:**
         *   **(Linux/macOS):** `base64 -w 0 your_credentials.json`
         *   **(Windows PowerShell):**
