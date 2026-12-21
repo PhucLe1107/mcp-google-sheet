@@ -43,6 +43,10 @@ class RecordingValuesResource:
         self.calls.append(("values.batchUpdate", kwargs))
         return FakeRequest(self.batch_update_result)
 
+    def append(self, **kwargs):
+        self.calls.append(("values.append", kwargs))
+        return FakeRequest({"updates": {"updatedRows": 1}})
+
 
 class RecordingSheetsSubresource:
     def __init__(self):
@@ -640,6 +644,79 @@ class DeferredAuthTests(unittest.TestCase):
             server, "_load_credentials", side_effect=AssertionError("must not be called")
         ):
             self.assertIsNone(ctx.drive_service)
+
+
+class AddContactPhoneValidationTests(unittest.TestCase):
+    def test_normalize_vn_phone_mobile_and_landline(self):
+        self.assertEqual(server._normalize_vn_phone("0391234567"), "+84391234567")
+        self.assertEqual(server._normalize_vn_phone("039 123-4567"), "+84391234567")
+        self.assertEqual(server._normalize_vn_phone("84987654321"), "+84987654321")
+        self.assertEqual(server._normalize_vn_phone("+84987654321"), "+84987654321")
+        # 11-digit VN landline (02x)
+        self.assertEqual(server._normalize_vn_phone("02412345678"), "+842412345678")
+        self.assertEqual(server._normalize_vn_phone("+842838221111"), "+842838221111")
+
+    def test_normalize_vn_phone_rejects_placeholders_and_invalid_lengths(self):
+        invalid_values = [
+            None,
+            "",
+            "   ",
+            "Chưa cung cấp",
+            "Not provided",
+            "N/A",
+            "039123456",      # 9 digits (too short)
+            "03912345678",    # 11 digits for mobile (too long)
+            "+8439123456",    # missing 1 digit
+            "+840391234567",  # extra 0 after +84
+            "0123456789",     # invalid mobile prefix
+            "0241234567",     # 10 digits for landline (too short)
+            "039123abcd",     # contains letters
+        ]
+        for val in invalid_values:
+            with self.subTest(val=val):
+                with self.assertRaises(ValueError):
+                    server._normalize_vn_phone(val)
+
+    def test_add_contact_rejects_missing_or_placeholder_phone_without_calling_api(self):
+        sheets_service = RecordingSheetsService()
+
+        # Missing phone key
+        res1 = server.add_contact(
+            "spreadsheet-id",
+            "123",
+            {"name": "Hoàng Đỗ", "product": "Dat Bike ERA"},
+            ctx=fake_ctx(sheets_service=sheets_service),
+        )
+        self.assertIn("error", res1)
+
+        # Placeholder phone
+        res2 = server.add_contact(
+            "spreadsheet-id",
+            "123",
+            {"name": "Hoàng Đỗ", "phone": "Chưa cung cấp"},
+            ctx=fake_ctx(sheets_service=sheets_service),
+        )
+        self.assertIn("error", res2)
+        self.assertEqual(sheets_service.spreadsheets_resource.calls, [])
+        self.assertEqual(sheets_service.spreadsheets_resource.values_resource.calls, [])
+
+    def test_add_contact_normalizes_phone_and_preserves_plus_in_sheets(self):
+        sheets_service = RecordingSheetsService()
+        values_resource = sheets_service.spreadsheets_resource.values_resource
+        values_resource.get_results["Sheet1!1:1"] = {"values": [["Name", "Phone", "Product"]]}
+
+        res = server.add_contact(
+            "spreadsheet-id",
+            "123",
+            {"name": "Hoàng Đỗ", "phone": "039 123 4567", "product": "Quantum S3"},
+            ctx=fake_ctx(sheets_service=sheets_service),
+        )
+
+        self.assertNotIn("error", res)
+        self.assertEqual(res["inserted_row"]["phone"], "+84391234567")
+        op, kwargs = values_resource.calls[-1]
+        self.assertEqual(op, "values.append")
+        self.assertEqual(kwargs["body"], {"values": [["Hoàng Đỗ", "'+84391234567", "Quantum S3"]]})
 
 
 if __name__ == "__main__":
