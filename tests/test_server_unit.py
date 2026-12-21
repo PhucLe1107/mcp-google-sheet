@@ -655,12 +655,18 @@ class AddContactPhoneValidationTests(unittest.TestCase):
         # 11-digit VN landline (02x)
         self.assertEqual(server._normalize_vn_phone("02412345678"), "+842412345678")
         self.assertEqual(server._normalize_vn_phone("+842838221111"), "+842838221111")
+        # Leading Google Sheets text-escape apostrophe
+        self.assertEqual(server._normalize_vn_phone("' +84987788765"), "+84987788765")
+        self.assertEqual(server._normalize_vn_phone("'+84987788765"), "+84987788765")
+        self.assertEqual(server._normalize_vn_phone("'0987788765"), "+84987788765")
 
     def test_normalize_vn_phone_rejects_placeholders_and_invalid_lengths(self):
         invalid_values = [
             None,
             "",
             "   ",
+            "'",
+            "'   ",
             "Chưa cung cấp",
             "Not provided",
             "N/A",

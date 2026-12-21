@@ -626,11 +626,13 @@ def _normalize_vn_phone(phone: Any) -> str:
         raise ValueError("Phone number is required.")
 
     raw = str(phone).strip()
-    if not raw:
+    # Strip leading apostrophe(s) if caller prefixed text-escape for Google Sheets (e.g. "' +84987788765")
+    stripped = raw.lstrip("'").strip()
+    if not stripped:
         raise ValueError("Phone number is required.")
 
     # Remove common formatting characters (spaces, hyphens, dots, parentheses)
-    cleaned = re.sub(r"[\s\-\.\(\)]+", "", raw)
+    cleaned = re.sub(r"[\s\-\.\(\)]+", "", stripped)
 
     # Match VN mobile (0[35789] + 8 digits) or VN landline (02 + 9 digits),
     # with prefix 0, 84, or +84
