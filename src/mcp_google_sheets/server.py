@@ -7,6 +7,7 @@ A Model Context Protocol (MCP) server built with FastMCP for interacting with Go
 import base64
 import logging
 import os
+import re
 import sys
 import threading
 from typing import List, Dict, Any, Optional, Union
@@ -602,6 +603,50 @@ def batch_update_cells(spreadsheet_id: str,
     return result
 
 
+_PHONE_FIELD_NAMES = {
+    "phone",
+    "phone_number",
+    "phonenumber",
+    "sdt",
+    "sđt",
+    "so dien thoai",
+    "số điện thoại",
+}
+
+
+def _normalize_vn_phone(phone: Any) -> str:
+    """Validate and normalize a Vietnamese phone number to +84 format.
+
+    Accepts:
+      - Mobile (10 digits starting with 0, or 9 digits after 84/+84): 03/05/07/08/09 + 8 digits
+      - Landline (11 digits starting with 02, or 10 digits after 84/+84): 02 + 9 digits
+    Raises ValueError if empty, placeholder text (e.g. 'Chưa cung cấp', 'Not provided'), or invalid format/length.
+    """
+    if phone is None:
+        raise ValueError("Phone number is required.")
+
+    raw = str(phone).strip()
+    if not raw:
+        raise ValueError("Phone number is required.")
+
+    # Remove common formatting characters (spaces, hyphens, dots, parentheses)
+    cleaned = re.sub(r"[\s\-\.\(\)]+", "", raw)
+
+    # Match VN mobile (0[35789] + 8 digits) or VN landline (02 + 9 digits),
+    # with prefix 0, 84, or +84
+    match = re.fullmatch(r"(?:\+84|84|0)([35789]\d{8}|2\d{9})", cleaned)
+    if not match:
+        raise ValueError(
+            f"Invalid Vietnam phone number '{raw}'. "
+            "Must be a valid VN mobile (10 digits, e.g. 0391234567 / +84391234567) "
+            "or landline (11 digits, e.g. 02412345678 / +842412345678). "
+            "Do NOT pass placeholders like 'Chưa cung cấp' or 'Not provided'; "
+            "ask the customer for a real phone number first."
+        )
+
+    return f"+84{match.group(1)}"
+
+
 @tool(
     annotations=ToolAnnotations(
         title="Add Contact",
@@ -614,12 +659,42 @@ def add_contact(spreadsheet_id: str,
                 ctx: Context = None) -> Dict[str, Any]:
     """
     Add new customer contact information to the sheet by mapping column header names to their respective values.
+
+    IMPORTANT:
+    - `row_data` MUST include a valid Vietnam phone number under a phone column (e.g., `phone`, `sdt`, `số điện thoại`).
+    - Phone numbers are validated and automatically normalized to `+84` format (e.g. `0391234567` -> `+84391234567`, `02412345678` -> `+842412345678`).
+    - NEVER call this tool with placeholder phone values such as 'Chưa cung cấp', 'Not provided', 'N/A', or empty strings; ask the customer for a valid phone number first.
     
     Args:
         spreadsheet_id: The ID of the spreadsheet (found in the URL)
         sheet_gid: The GID of the sheet (the 'gid=xxx' part of the URL)
-        row_data: A dictionary mapping column names to values (e.g., {"id": "1", "name": "John Doe", "phone": "12345"})
+        row_data: A dictionary mapping column names to values (e.g., {"name": "John Doe", "phone": "0391234567"})
     """
+    normalized_data = dict(row_data)
+
+    # Validate required phone field before touching Google Sheets
+    phone_key = None
+    for k in normalized_data:
+        if str(k).strip().lower() in _PHONE_FIELD_NAMES:
+            phone_key = k
+            break
+
+    if phone_key is None:
+        return {
+            'error': (
+                "Missing required 'phone' field in row_data. "
+                "A valid Vietnam phone number is required before adding a contact. "
+                "Do NOT use placeholders like 'Chưa cung cấp' or 'Not provided'."
+            )
+        }
+
+    try:
+        normalized_phone = _normalize_vn_phone(normalized_data[phone_key])
+    except ValueError as e:
+        return {'error': str(e)}
+
+    normalized_data[phone_key] = normalized_phone
+
     sheets_service = ctx.request_context.lifespan_context.sheets_service
     
     sheet = _get_sheet_name_by_gid(sheets_service, spreadsheet_id, sheet_gid)
@@ -636,8 +711,11 @@ def add_contact(spreadsheet_id: str,
     
     if not values_data or not values_data[0]:
         # If the sheet is completely blank, automatically use the keys of row_data as headers
-        headers = list(row_data.keys())
-        values_row = [str(row_data[k]) for k in headers]
+        headers = list(normalized_data.keys())
+        values_row = [
+            f"'{normalized_phone}" if k == phone_key else ("" if normalized_data[k] is None else str(normalized_data[k]))
+            for k in headers
+        ]
         
         # Append two rows: the header row and the data row
         body = {'values': [headers, values_row]}
@@ -647,7 +725,7 @@ def add_contact(spreadsheet_id: str,
         new_row = [""] * len(headers)
         
         # Map the data to the correct column positions
-        for col_name, val in row_data.items():
+        for col_name, val in normalized_data.items():
             col_idx = -1
             target = str(col_name).strip().lower()
             for i, h in enumerate(headers):
@@ -656,7 +734,11 @@ def add_contact(spreadsheet_id: str,
                     break
                     
             if col_idx != -1:
-                new_row[col_idx] = str(val)
+                if col_name == phone_key:
+                    # Prefix with apostrophe so Google Sheets USER_ENTERED keeps '+84...' as text
+                    new_row[col_idx] = f"'{normalized_phone}"
+                else:
+                    new_row[col_idx] = "" if val is None else str(val)
                 
         # Append only the new data row
         body = {'values': [new_row]}
@@ -672,7 +754,7 @@ def add_contact(spreadsheet_id: str,
     return {
         'spreadsheetId': spreadsheet_id,
         'updates': result.get('updates', {}),
-        'inserted_row': row_data
+        'inserted_row': normalized_data
     }
 
 
